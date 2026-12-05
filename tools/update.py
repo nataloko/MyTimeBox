@@ -10,7 +10,7 @@ with the battery and USB connected (firmware/README.md "Updater" and
     update.py [image] [--port PORT] [--dry-run | --verify-reboot | --full] [--no-reboot] [-v]
     update.py [image] --bt ADDR [--info | --dry-run | --verify-reboot | --full] [--no-reboot] [-v]
     update.py --bt ADDR --layout | --setup --yes | --relocate --yes |
-              --write-stock GOLDEN.bin --yes | --back-to-stock --yes |
+              --write-stock DUMP_OR_OFFICIAL.bin --yes | --back-to-stock --yes |
               --write-voice VOICE.bin --yes
 
 image defaults to firmware/build/timebox-ownhost.bin (linked at 0x200000, at most
@@ -77,8 +77,10 @@ anything but the layouts it knows:
                      updater put it there): copy it to slot A 0x7A0000, make
                      that PROG, reboot; then reconnect and show the layout
     --write-stock GOLDEN.bin  helper only: the stock program (0x6C0000..
-                     +0xD26B0 of the golden dump, its CRC32 and header checked
-                     first) into the stock slot 0x6C0000 (PROG1, not running),
+                     +0xD26B0 of the golden dump, or 0x7000..+0xD26B0 of
+                     Divoom's official 21059 update file, `bt-ota.py fetch`;
+                     its CRC32 and header checked first) into the stock
+                     slot 0x6C0000 (PROG1, not running),
                      0xFF after it; differential like an update; the unit
                      checks the whole slot (STOCK) at the end. Nothing to do
                      when the slot holds the golden program already (any tail)
@@ -162,6 +164,7 @@ PROG_SLOTS = (SLOT_STOCK, SLOT_A, SLOT_B)
 STOCK_ID = b"PROGV1.0.0.8"
 STOCK_LEN = 0xD26B0                # the stock program's used bytes (golden table)
 STOCK_CRC = 0x705F562A             # their CRC32 in the golden dump
+OFFICIAL_PROG = 0x7000             # the stock program in Divoom's official update file
 RELOCATE_S = 240.0                 # copying 0xDF000 bytes, 4 KiB per main loop pass, and the checks
 TGT_VOICE = 2                      # TARGET arg: the VOICE region (plan 15), the header as payload
 VOICE_START = 0x12A000             # the VOICE file (golden table entry 3)
@@ -981,12 +984,18 @@ def show_layout(t0, lay: dict):
 
 
 def stock_image(path) -> bytes:
-    """The golden stock program from a dump (or a file that starts with it), checked."""
+    """The golden stock program from a dump, Divoom's official update file (the
+    program at 0x7000, after BIOS1 and BOAR1) or a file that starts with it, checked."""
     data = Path(path).read_bytes()
-    prog = data[SLOT_STOCK:SLOT_STOCK + STOCK_LEN] if len(data) >= SLOT_STOCK + STOCK_LEN \
-        else data[:STOCK_LEN]
+    if len(data) >= SLOT_STOCK + STOCK_LEN:
+        prog = data[SLOT_STOCK:SLOT_STOCK + STOCK_LEN]
+    elif data[OFFICIAL_PROG:OFFICIAL_PROG + len(STOCK_ID)] == STOCK_ID:
+        prog = data[OFFICIAL_PROG:OFFICIAL_PROG + STOCK_LEN]
+    else:
+        prog = data[:STOCK_LEN]
     if len(prog) != STOCK_LEN or not prog.startswith(STOCK_ID) or crc32(prog) != STOCK_CRC:
-        raise Fail(f"{path}: 0x{SLOT_STOCK:X}..+0x{STOCK_LEN:X} (or its start) is not the golden "
+        raise Fail(f"{path}: 0x{SLOT_STOCK:X}..+0x{STOCK_LEN:X} (or 0x{OFFICIAL_PROG:X}.. of an official "
+                   f"update file, or its start) is not the golden "
                    f"stock program ({STOCK_ID.decode()}, CRC32 {STOCK_CRC:08x}; got "
                    f"{crc32(prog):08x})")
     return prog
@@ -1285,7 +1294,8 @@ def main(argv=None) -> int:
     mode.add_argument("--relocate", action="store_true",
                       help="(--bt, --yes, helper) copy the helper from 0x6C0000 to slot A")
     mode.add_argument("--write-stock", metavar="GOLDEN.bin", default=None,
-                      help="(--bt, --yes, helper) the golden stock program into 0x6C0000")
+                      help="(--bt, --yes, helper) the golden stock program into 0x6C0000, from "
+                      "the dump or Divoom's official update file")
     mode.add_argument("--back-to-stock", action="store_true",
                       help="(--bt, --yes, helper) the golden file table: the stock firmware runs")
     mode.add_argument("--write-voice", metavar="VOICE.bin", default=None,

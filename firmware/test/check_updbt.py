@@ -48,7 +48,10 @@ Scenarios (the flash holds an old image in the running slot):
      again over the partial copy; --write-stock over a golden stock slot:
      nothing to do; refusals: --relocate from slot A, --write-stock with a
      wrong file (before any link) and from the stock slot, --back-to-stock
-     without the golden program, every write without --yes
+     without the golden program, every write without --yes; --write-stock
+     from Divoom's official update file (rebuilt from the dump: the program
+     at 0x7000), then again (nothing to do), and a changed one refused
+     before any link
  13. plan 15 (--write-voice; the simulator checks the header TARGET 2 carries
      and the written region with the real app/voicefmt.c): the image refused
      before any link (size, index, list CRC, data sum) and without --yes; the
@@ -595,6 +598,57 @@ def test_maint():
     check(r.returncode == 2, "--layout without --bt: exit 2")
 
 
+def official_file():
+    """Divoom's official 21059 update file rebuilt from the dump (the vendor file
+    is never in the repository): BIOS1, BOAR1 with 0x340..0x3FF as 0xFF, the
+    stock program, the trailer; check_bt_ota.py proves it matches the real one"""
+    with open(GOLDEN, "rb") as f:
+        g = f.read()
+    boar = bytearray(g[0x87F000:0x880000])
+    boar[0x340:0x400] = b"\xff" * 0xC0
+    return (g[0x8000:0xE000] + bytes(boar) + g[SLOT_STOCK:SLOT_STOCK + STOCK_LEN]
+            + bytes.fromhex("11435200004449564f4f4d5550444154458349df04"))
+
+
+def test_write_stock_official():
+    print("== plan 14: --write-stock from Divoom's official update file")
+    if not GOLDEN.exists():
+        print(f"     {GOLDEN} missing: official file checks skipped")
+        return
+    gtable, gstock = golden_parts()
+    off = work / "official.bin"
+    off.write_bytes(official_file())
+    check(up.stock_image(off) == gstock[:STOCK_LEN], "stock_image: the official file's program at 0x7000")
+    # the helper at slot A, the stock slot holding something else: written from the official file
+    helper = helper_image()
+    old, _ = variant("y")
+    flash = flash_table({SLOT_A: helper, SLOT_STOCK: old}, installed(gtable))
+    sim = Sim("official", flash, "--running", "A", "--maint")
+    r = sim.update("--write-stock", str(off), "--yes")
+    r2 = sim.update("--write-stock", str(off), "--yes")
+    sim.stop()
+    check(r.returncode == 0 and "the golden stock program, 861872 bytes, CRC32 705f562a" in r.stdout and
+          "TARGET: ERASE, WRITE and CRC go to the stock slot" in r.stdout and
+          "STOCK: the unit finds the golden stock program" in r.stdout,
+          f"--write-stock OFFICIAL --yes: written and checked (exit {r.returncode})")
+    check(r2.returncode == 0 and "nothing to do" in r2.stdout, "--write-stock OFFICIAL again: nothing to do")
+    f = sim.flash
+    check(f[SLOT_STOCK:SLOT_STOCK + STOCK_LEN] == gstock[:STOCK_LEN] and
+          f[SLOT_STOCK + STOCK_LEN:SLOT_STOCK + SIZE] == b"\xff" * (SIZE - STOCK_LEN) and
+          f[:SLOT_STOCK] == flash[:SLOT_STOCK] and f[SLOT_STOCK + SIZE:] == flash[SLOT_STOCK + SIZE:],
+          "the stock slot: the golden program, 0xFF after it; nothing else changed")
+    # a wrong byte in the official file's program: refused before any link
+    bad = bytearray(off.read_bytes())
+    bad[0x7000 + 0x1000] ^= 1
+    badf = work / "official-bad.bin"
+    badf.write_bytes(bytes(bad))
+    sim = Sim("officialbad", flash, "--running", "A", "--maint")
+    r = sim.update("--write-stock", str(badf), "--yes")
+    sim.stop()
+    check(r.returncode == 2 and "not the golden stock program" in r.stdout and sim.num("links") == 0,
+          "--write-stock with a changed official file: exit 2 before any link")
+
+
 # ---- plan 15 --------------------------------------------------------------------------------
 
 
@@ -899,6 +953,7 @@ def main():
         test_wrong_boot()
         test_misc()
         test_maint()
+        test_write_stock_official()
         test_voice()
     finally:
         for f in work.iterdir():

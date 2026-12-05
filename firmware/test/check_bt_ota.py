@@ -7,10 +7,15 @@
 image builder, and a model of the stock updater (paging bitmap, last page
 quirk, byte sum, idle repair, resume scan) that the install loop runs against
 through an in-memory link, with dropped frames and dropped links. No sockets
-are opened; the golden dump is only read."""
+are opened, except a local fake update service on 127.0.0.1 for `fetch`
+(never Divoom's servers); the golden dump is only read. Divoom's official
+update file is rebuilt from the dump for the `--official` checks."""
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
+import json
 import os
 import socket
 import struct
@@ -468,7 +473,8 @@ def parse_exit(argv):
 
 
 check("cli: --help for every command", all(parse_exit(a) == 0 for a in (
-    ["--help"], ["info", "--help"], ["image", "--help"], ["install", "--help"], ["abort", "--help"])))
+    ["--help"], ["info", "--help"], ["image", "--help"], ["fetch", "--help"], ["install", "--help"],
+    ["abort", "--help"])))
 check("cli: --addr required for every radio command", all(parse_exit(a) == 2 for a in (
     ["info"], ["abort"], ["install", "x.img", "--yes"])))
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -478,6 +484,115 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
     except SystemExit as e:
         code = e.code
 check("cli: a bad --addr is a usage error", code == 2)
+
+
+# ------------------------------------------------------------ fetch
+
+class FakeService:
+    """The update service and the file host on 127.0.0.1: `answer` is what
+    GetUpdateFileV3 returns, `files` maps a path to its bytes."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        svc = self
+        self.answer, self.files, self.requests = {}, {}, []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body, ctype="application/octet-stream"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                svc.requests.append(("POST", self.path, self.rfile.read(n), self.headers.get("User-Agent")))
+                if self.path == "/api/GetUpdateFileV3":
+                    self._send(200, json.dumps(svc.answer).encode(), "application/json")
+                else:
+                    self._send(404, b"")
+
+            def do_GET(self):
+                svc.requests.append(("GET", self.path, b"", self.headers.get("User-Agent")))
+                body = svc.files.get(self.path)
+                self._send(200, body) if body is not None else self._send(404, b"")
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_fetch(td, official, unknown):
+    svc = FakeService()
+    old_env = {k: os.environ.get(k) for k in ("BT_OTA_API", "BT_OTA_FILES")}
+    os.environ["BT_OTA_API"], os.environ["BT_OTA_FILES"] = svc.base + "/api", svc.base + "/files"
+    fid = "group1/M00/DF/07/test.bin"
+
+    def serve(data, sha1=None, code=0):
+        svc.answer = {"ReturnCode": code, "FileId": fid, "Version": 21059,
+                      "Sha1": sha1 or hashlib.sha1(data).hexdigest(),
+                      "Explain": base64.b64encode(b"Fix Bugs!").decode()}
+        svc.files = {"/files/" + fid: data}
+        svc.requests.clear()
+
+    def fetch(name):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ota.main(["fetch", "--out", str(td / name)])
+        return rc, out.getvalue()
+
+    try:
+        serve(official)
+        rc, text = fetch("f1.bin")
+        post = svc.requests[0] if svc.requests else None
+        check("fetch: success: saved, known, usable, exit 0",
+              rc == 0 and (td / "f1.bin").read_bytes() == official and "usable" in text
+              and "known: Divoom's 21059 file" in text and "Fix Bugs!" in text, text)
+        check("fetch: says what it contacts, asks for hardware 21 with a generic User-Agent",
+              svc.base + "/api/GetUpdateFileV3" in text and svc.base + "/files/" + fid in text
+              and post and post[1] == "/api/GetUpdateFileV3"
+              and json.loads(post[2]) == {"Hardware": 21, "IsTest": False, "Language": "EN", "UpdateFlag": 2}
+              and post[3] == ota.USER_AGENT, f"{text} {svc.requests}")
+        serve(official, sha1="0" * 40)
+        rc, text = fetch("f2.bin")
+        check("fetch: an SHA-1 mismatch: exit 1, not saved",
+              rc == 1 and "not saved" in text and not (td / "f2.bin").exists(), text)
+        serve(unknown)
+        rc, text = fetch("f3.bin")
+        check("fetch: an unknown but self consistent file: saved, reported as not usable, exit 1",
+              rc == 1 and (td / "f3.bin").read_bytes() == unknown and "not a known file" in text
+              and "NOT usable" in text and "BOAR1" in text, text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc3 = ota.main(["image", "--official", str(td / "f3.bin"), "--stock", "--out", str(td / "f3.img")])
+        check("fetch: that file is refused by image --official", rc3 == 1 and not (td / "f3.img").exists())
+        serve(official)
+        rc, text = fetch("f1.bin")
+        check("fetch: refuses to overwrite an existing file, contacts nothing",
+              rc == 1 and "refusing to overwrite" in text and not svc.requests
+              and (td / "f1.bin").read_bytes() == official, text)
+        serve(official, code=1)
+        rc, text = fetch("f4.bin")
+        check("fetch: the service's error code: exit 1, no download",
+              rc == 1 and "ReturnCode 1" in text and not (td / "f4.bin").exists()
+              and all(r[0] == "POST" for r in svc.requests), text)
+    finally:
+        svc.close()
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 
 # ------------------------------------------------------------ device model
 
@@ -830,6 +945,84 @@ if GOLDEN.exists():
 
     res, dev, link, saved, text = run(img_s, hooks={"host_hook": drop_p1000})
     check("stock image: a dropped page in the middle is repaired", res.ok and dev.applied == img_s, repr(res))
+
+    # Divoom's official update file, rebuilt from the dump (the vendor file is
+    # never in the repository): dump BIOS1 + BOAR1 with 0x340..0x3FF as 0xFF +
+    # the stock PROG + the trailer. Its SHA-1 matching the service's proves
+    # the layout is understood byte for byte.
+    boar = bytearray(golden[0x87F000:0x880000])
+    boar[0x340:0x400] = b"\xff" * 0xC0
+    official = (golden[0x8000:0xE000] + bytes(boar) + golden[0x6C0000:0x6C0000 + 0xD26B0]
+                + bytes.fromhex("11435200004449564f4f4d5550444154458349df04"))
+    check("official: the file rebuilt from the dump has the service's SHA-1 eb52e6a6...",
+          hashlib.sha1(official).hexdigest() == "eb52e6a691bd22dbd6a33247cf0c52560b4ea6b0"
+          and len(official) == ota.OFFICIAL_SIZE == 890565)
+    check("official: trailer version 21059", ota.official_version(official) == 21059)
+
+    def only_boar_filler(a, b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(a) == len(b) and diff == list(range(0x6340, 0x6400))
+
+    oi, op = ota.build_image_official(official, ours)
+    di, dp = ota.build_image(golden, ours)
+    check("official: our image equals the dump based one except BOAR1 0x340..0x3FF",
+          op == dp and only_boar_filler(oi, di))
+    oi_s, op_s = ota.build_image_official(official, None, stock=True)
+    check("official: --stock image equals the dump based one except BOAR1 0x340..0x3FF",
+          op_s == prog_s and only_boar_filler(oi_s, img_s))
+
+    def official_with(off, xor=1):
+        o = bytearray(official)
+        o[off] ^= xor
+        return bytes(o)
+
+    check("official: a changed BIOS1 byte refused",
+          "BIOS1" in (raises(ota.build_image_official, official_with(0x100), ours) or ""))
+    check("official: a changed BOAR1 byte refused",
+          "BOAR1" in (raises(ota.build_image_official, official_with(0x6050), ours) or ""))
+    check("official: a changed BOAR1 filler byte refused too (the known file only)",
+          "BOAR1" in (raises(ota.build_image_official, official_with(0x6340), ours) or ""))
+    check("official: a truncated file refused",
+          "truncated" in (raises(ota.build_image_official, official[:-1], ours) or ""))
+    check("official: a wrong stock CRC refused",
+          "CRC32" in (raises(ota.build_image_official, official_with(0x7000 + 0x1000), None, True) or ""))
+    check("official: no trailer refused",
+          "trailer" in (raises(ota.build_image_official, official_with(len(official) - 10), ours) or ""))
+    check("official: --prog and --stock are exclusive",
+          raises(ota.build_image_official, official, ours, True) is not None
+          and raises(ota.build_image_official, official, None, False) is not None)
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "official.bin").write_bytes(official)
+        (td / "p.bin").write_bytes(ours)
+        (td / "bad.bin").write_bytes(official_with(0x100))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ota.main(["image", "--official", str(td / "official.bin"), "--prog", str(td / "p.bin"),
+                           "--out", str(td / "o.img")])
+        check("cli image --official: writes the image, reports the known SHA-1",
+              rc == 0 and (td / "o.img").read_bytes() == oi and "known: Divoom's 21059 file" in out.getvalue(),
+              out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ota.main(["image", "--official", str(td / "official.bin"), "--stock", "--out", str(td / "s.img")])
+        check("cli image --official --stock", rc == 0 and (td / "s.img").read_bytes() == oi_s)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ota.main(["image", "--official", str(td / "bad.bin"), "--prog", str(td / "p.bin"),
+                           "--out", str(td / "b.img")])
+        check("cli image --official with a changed BIOS1: exit 1, SHA-1 not known, no image",
+              rc == 1 and "not a known file" in out.getvalue() and "BIOS1" in out.getvalue()
+              and not (td / "b.img").exists(), out.getvalue())
+        check("cli image: --official together with --golden is a usage error",
+              parse_exit(["image", "--stock", "--official", "x", "--golden", "y", "--out", "z"]) == 2)
+
+        # fetch against a local fake update service (never Divoom's servers)
+        socket.socket = _real_socket
+        try:
+            test_fetch(td, official, official_with(0x6050))
+        finally:
+            socket.socket = _no_socket
 else:
     print("skip: golden dump not found, real stock image checks not run")
 

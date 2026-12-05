@@ -16,8 +16,8 @@ A replacement firmware for the **Divoom Timebox Evo** pixel clock and Bluetooth 
 ## What you need
 
 - A **Divoom Timebox Evo with an AK1052** inside (check the chip marking; the newer "TimeBox-Evo-audio" with an Anyka 105xE is **not** supported).
-- A **Raspberry Pi RP2040-Zero** (or another RP2040 board), a way to take the SPI flash chip off the board (hot air) and ideally a SOP-8 208 mil socket. [`docs/hardware.md`](docs/hardware.md) has the parts, the wiring and the safety rules.
-- A **Linux PC** (developed on Fedora 44 and 45; any recent distribution should work) with Bluetooth (BlueZ) if you want to update over Bluetooth.
+- A **Linux PC with Bluetooth** (BlueZ; developed on Fedora 44 and 45, any recent distribution should work). For a closed clock that is all: the first install can go through the clock's own updater (step 3, route A).
+- Optional, for the chip route, a full backup and recovery: a **Raspberry Pi RP2040-Zero** (or another RP2040 board), a way to take the SPI flash chip off the board (hot air) and ideally a SOP-8 208 mil socket. [`docs/hardware.md`](docs/hardware.md) has the parts, the wiring and the safety rules.
 - An **Android phone** (Android 12 or newer) for the app. There is no iOS app.
 
 ## How it fits together
@@ -35,17 +35,7 @@ Our firmware is linked to run where the stock program ran and uses a small, chec
 
 ## Getting started
 
-### 1. Back up your clock
-
-Follow [`docs/hardware.md`](docs/hardware.md): build the programmer firmware, take the flash chip off, read it twice with `tools/dump-flash.sh`. You get `dumps/timebox-<date>-golden.bin`. **Keep copies of it in several places.** Then extract its files for the build checks:
-
-```sh
-uv run --script tools/anyka-files.py --extract analysis/files dumps/timebox-*-golden.bin
-```
-
-The firmware and the tools look for the dump as `dumps/timebox-*-golden.bin`, or wherever the environment variable `TIMEBOX_DUMP` points.
-
-### 2. Set up the build tools
+### 1. Set up the build tools
 
 The firmware needs an ARM cross compiler and Python; the checks need a host C compiler and a few Python packages (through [uv](https://docs.astral.sh/uv/)). The development PC runs them in a [Distrobox](https://distrobox.it/) container, which keeps the host clean:
 
@@ -57,20 +47,76 @@ distrobox enter divoom-fw -- sudo dnf install -y arm-none-eabi-gcc-cs arm-none-e
 
 (With the tools installed on the host directly, run the same commands without `distrobox enter`. Tested with arm-none-eabi-gcc 15.2.)
 
-### 3. Build and check the firmware
+### 2. Build and check the firmware
 
 ```sh
 firmware/build.sh      # -> firmware/build/timebox-ownhost.bin (re-runs itself in divoom-fw if the compiler is missing)
 firmware/check.sh      # host tests and image checks, about 10 minutes
 ```
 
-`check.sh` runs about forty test programs: the firmware's own logic on the PC (the Bluetooth controller against a model of the radio hardware, BTstack and our Bluetooth host against a scripted phone, the audio pipeline, the updater with injected faults, the settings store with power cuts at every byte), and `check.py`, which proves things about the image itself (every fixed entry point the boot code calls, no code outside its windows, no vendor bytes in the image). Stages that need your dump say `SKIPPED` without one.
+`check.sh` runs about forty test programs: the firmware's own logic on the PC (the Bluetooth controller against a model of the radio hardware, BTstack and our Bluetooth host against a scripted phone, the audio pipeline, the updater with injected faults, the settings store with power cuts at every byte), and `check.py`, which proves things about the image itself (every fixed entry point the boot code calls, no code outside its windows, no vendor bytes in the image). Stages that need a dump of your clock's flash (route B below) say `SKIPPED` without one.
 
 The build id (`platform-v1-<n>-g<commit>`) shows on the clock's boot screen. In a copy of this repository it comes from the `VERSION` file, plus `-dirty` for local changes.
 
-### 4. The first install
+### 3. The first install
 
-The clock's own updater cannot be used from a PC without vendor files, so the first install writes the flash directly, with the chip in the programmer:
+Two routes. **Route A** needs nothing but the PC and goes through the clock's own Bluetooth updater; **route B** takes the flash chip out, which also gives you a full backup and the way to recover from anything.
+
+#### Route A: a closed clock, through its own updater (no dump, no opening)
+
+The clock's stock updater takes a package of its boot code, its board file and a program. Those two vendor parts come from **Divoom's own official update file**, which `bt-ota.py fetch` downloads from Divoom's update service and checks (the same file the Divoom app installs, version 21059; nothing of it is in this repository, the tool checks it against known hashes). The program is our **maintenance helper**, which then puts our firmware in place.
+
+Before you start: the clock on its charger with a full battery (a power cut while its updater rewrites the boot code needs route B to recover), your phone's Bluetooth off (the clock allows one link at a time), and the clock running its stock firmware.
+
+```sh
+env MAINT=1 firmware/build.sh                          # the helper: firmware/build/timebox-ownhost-maint.bin
+firmware/build.sh                                      # our firmware: firmware/build/timebox-ownhost.bin
+python3 tools/bt-ota.py fetch --out divoom-21059.bin   # Divoom's official update file, checked
+python3 tools/bt-ota.py image --official divoom-21059.bin \
+    --prog firmware/build/timebox-ownhost-maint.bin --out helper.img
+```
+
+Pair the PC with the clock while a scan runs (BlueZ forgets a scanned device when the scan stops). The stock clock shows up as `TimeBox-Evo-...` with an address starting `11:75:58`:
+
+```
+$ bluetoothctl
+[bluetooth]# agent NoInputNoOutput
+[bluetooth]# default-agent
+[bluetooth]# scan on
+[bluetooth]# pair 11:75:58:XX:XX:XX
+[bluetooth]# scan off
+```
+
+If you once set a Bluetooth password in the Divoom app, the clock asks for it here. Then:
+
+```sh
+python3 tools/bt-ota.py info --addr 11:75:58:XX:XX:XX       # must report a version 21xxx
+python3 tools/bt-ota.py install --addr 11:75:58:XX:XX:XX helper.img --ver 21060 --yes
+```
+
+The clock takes the helper (about 3,100 pages) in a minute or so, rewrites its boot code (with the same bytes it had) and restarts into the helper. The helper makes its own Bluetooth address and shows up as `MyTimeBox-XXXX`; its key store is empty, so it accepts this first pairing (pair it the same way). Then:
+
+```sh
+python3 tools/update.py --bt AA:BB:CC:DD:EE:FF --layout     # where everything is
+python3 tools/update.py --bt AA:BB:CC:DD:EE:FF --setup --yes                       # adds the second program slot
+python3 tools/update.py --bt AA:BB:CC:DD:EE:FF firmware/build/timebox-ownhost.bin   # our firmware, on trial
+```
+
+If `--layout` says the helper runs from `0x6C0000` (a clock that once took an official update puts it there), run `--relocate --yes` and then `--write-stock divoom-21059.bin --yes` before `--setup`. **The way back** to the stock firmware, while the helper runs: `update.py --bt ... --back-to-stock --yes`; the stock updater then works again.
+
+Tried on two clocks (version 21059): one with the packages built from a flash dump, one with Divoom's file. Not tried yet with Divoom's file: the relocate case (its steps passed with dump built packages), clocks that report version 20001.
+
+#### Route B: the flash chip out
+
+Back up your clock first. Follow [`docs/hardware.md`](docs/hardware.md): build the programmer firmware, take the flash chip off, read it twice with `tools/dump-flash.sh`. You get `dumps/timebox-<date>-golden.bin`. **Keep copies of it in several places.** Then extract its files for the build checks:
+
+```sh
+uv run --script tools/anyka-files.py --extract analysis/files dumps/timebox-*-golden.bin
+```
+
+The firmware and the tools look for the dump as `dumps/timebox-*-golden.bin`, or wherever the environment variable `TIMEBOX_DUMP` points.
+
+Then write the flash directly, with the chip in the programmer:
 
 ```sh
 uv run --script tools/make-flash-patch.py patch firmware/build/timebox-ownhost.bin
@@ -95,9 +141,9 @@ python3 tools/tbx.py slot           # running=A, progb=yes
 
 **Back to stock:** `tools/make-flash-patch.py revert` rebuilds the original file table and program from your dump; write those regions the same way.
 
-### 5. Updating
+### 4. Updating
 
-Once the clock runs our firmware, it updates itself; the chip stays in the clock and the battery connected:
+Once the clock runs our firmware, it updates itself, over Bluetooth or (route B's wiring) the UART link; the battery stays connected:
 
 ```sh
 python3 tools/update.py firmware/build/timebox-ownhost.bin --dry-run   # link test
@@ -129,8 +175,8 @@ Comments and `firmware/README.md` often name plan documents and research notes (
 
 ## Known issues and limitations
 
-- **First install needs the flash chip out** (or careful in circuit work), and a dump of your own clock. A closed clock can in principle take our firmware through its stock Bluetooth updater (`tools/bt-ota.py`, used on the author's second clock), but the update image that tool builds needs the boot code and board file from a dump of a clock you own, so it does not help a newcomer yet.
-- **Your dump is needed to build the flash image and for part of the checks**; nothing of the vendor's firmware can be distributed here.
+- **The first install on a closed clock** depends on Divoom's update service still serving the official file (`bt-ota.py fetch`); keep a copy of it. Route A was tried on two clocks; the relocate case and clocks reporting version 20001 not yet with Divoom's file.
+- **Route A leaves no backup** of your clock's flash; only route B makes one. A dump is also needed for part of the checks; nothing of the vendor's firmware can be distributed here.
 - **Classic Bluetooth is basic rate only** (no EDR): plenty for SBC music, but no faster data. No calls (no SCO), no sniff mode, no AAC.
 - **Pairing is Just Works** (no code shown on the screen); pairing is accepted only while the clock is in pairing mode. The clock keeps four classic Bluetooth bonds; a fifth replaces the oldest.
 - **One phone streams at a time** (the clock reconnects to the last one).

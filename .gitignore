@@ -30,3 +30,6 @@ tools/dongle/build/
 __pycache__/
 *.pyc
 .venv/
+
+# raw copies tools/uartcap.py keeps in the current folder (device logs)
+uartcap-*.log

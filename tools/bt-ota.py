@@ -8,7 +8,9 @@ classic SPP (RFCOMM channel 1, no SDP), to install our firmware on a closed
 unit (analysis/bt/14-unit2-plan.md 4.1; protocol: analysis/bt/08-ota-plan.md 3).
 
     bt-ota.py info    --addr AA:BB:CC:DD:EE:FF
-    bt-ota.py image   (--prog PATH | --stock) [--golden DUMP] --out IMAGE [--expect-out SLOTIMG]
+    bt-ota.py image   (--prog PATH | --stock) [--golden DUMP | --official FILE] --out IMAGE
+                      [--expect-out SLOTIMG]
+    bt-ota.py fetch   --out FILE [--hardware 21]
     bt-ota.py install --addr AA:BB:CC:DD:EE:FF IMAGE [--ver 21060] [--pace-ms 20] [--log FILE] --yes
     bt-ota.py abort   --addr AA:BB:CC:DD:EE:FF
 
@@ -25,6 +27,29 @@ image    offline, no radio. Builds the update image: BIOS1 (golden
          slot as it will be after the install: PROG, 0x00 to the end of its
          last 256 byte page, 0xFF up to 0xDF000 (what update.py --dry-run
          compares against).
+         --official FILE instead of a dump: BIOS1, BOAR1 and the stock PROG
+         come from Divoom's own update file (version 21059, see `fetch`),
+         so the clock need not be opened. Its layout is our image's:
+         BIOS1 0x0000..0x5FFF, BOAR1 0x6000..0x6FFF, the stock PROG from
+         0x7000 (0xD26B0 bytes), then a 21 byte trailer with
+         "DIVOOMUPDATE". The file is checked first: its size, the trailer,
+         the PROG header and CRC32, and the SHA-256 of BIOS1 and BOAR1
+         against the known 21059 values (our firmware is built and checked
+         against that BIOS1; any other file is refused). Its SHA-1 is
+         printed, known or not. The image equals the dump's except BOAR1
+         0x340..0x3FF, unread filler (0xFF in the file, 0x00 in a dump).
+fetch    asks Divoom's update service which file the app would install
+         (POST <api>/GetUpdateFileV3, {"Hardware": 21, ...}, no login),
+         prints the answer (version, file id, SHA-1, the explain text),
+         downloads <files>/<FileId>, checks its SHA-1 against the answer,
+         saves it to --out (never over an existing file), then checks the
+         parts as `image --official` does and says whether `image` can use
+         it. Exit 0 only for a usable file. The two hosts are printed
+         before they are contacted; base URLs from $BT_OTA_API (default
+         https://app.divoom-gz.com) and $BT_OTA_FILES (default
+         http://f.divoom-gz.com), so the tests can use a local server.
+         The vendor file is the user's own download: it is never kept in
+         this repository or redistributed, only its hashes are.
 install  refuses without --yes. On one link: `97 00` must report 21059 (or
          20001 with a 200xx --ver); name and address are printed; `98` (flag
          0, ver, size, sum) and up to 30 s for the reply (the unit erases
@@ -40,10 +65,13 @@ install  refuses without --yes. On one link: `97 00` must report 21059 (or
 abort    sends `BA 00`.
 
 Exit code 0 on success, 1 on any failure, 2 for bad arguments.
-Stdlib only, BlueZ sockets; runs with uv or plain python3. The unit must be
-paired with the PC first (phone Bluetooth off; the stock unit allows one link).
+Stdlib only, BlueZ sockets (fetch: urllib); runs with uv or plain python3.
+The unit must be paired with the PC first (phone Bluetooth off; the stock
+unit allows one link).
 """
 import argparse
+import base64
+import hashlib
 import json
 import re
 import select
@@ -87,6 +115,20 @@ PROG_MAX = 0xDF000
 BIOS_KEPT = ((0x20, 0x3C), (0x48, 0x84))      # ranges the update keeps from the old page 0
 STOCK_VER, VARIANT_VER = 21059, 20001
 GOLDEN_SIZE = 0x1000000
+
+# Divoom's official update file (analysis/bt/14-unit2-plan.md 10): hashes only,
+# the vendor bytes are read from the user's own download
+OFFICIAL_PROG_OFF = BIOS1_SIZE + BOAR1_SIZE
+OFFICIAL_TRAILER = 21
+OFFICIAL_SIZE = OFFICIAL_PROG_OFF + STOCK_USED + OFFICIAL_TRAILER     # 890,565 bytes
+OFFICIAL_MAGIC = b"DIVOOMUPDATE"
+OFFICIAL_SHA1 = {"eb52e6a691bd22dbd6a33247cf0c52560b4ea6b0": 21059}
+OFFICIAL_BIOS1_SHA256 = "9bb2a1217b07889091b39cb067f3b9418594fcbda3b19cd30a6579e6cb4e7d13"
+OFFICIAL_BOAR1_SHA256 = "8ebe4a24ac0afbb18c49d951be3468b1e013661eda55eaf92fa18d8d90c7d103"
+API_BASE, FILES_BASE = "https://app.divoom-gz.com", "http://f.divoom-gz.com"
+USER_AGENT = "update-client/1.0"   # generic on purpose: nothing about us or the user
+FETCH_MAX = 0x400000               # an update file is under 1 MiB; stop reading well past that
+HTTP_TIMEOUT = 30.0
 
 
 class OtaError(Exception):
@@ -270,21 +312,70 @@ def build_image(golden: bytes, prog: bytes | None = None, stock: bool = False):
             raise OtaError(f"golden {STOCK_OFF:#x} does not start with {STOCK_HEADER.decode()}")
         if zlib.crc32(p) != STOCK_CRC:
             raise OtaError(f"golden stock PROG CRC32 {zlib.crc32(p):#010x}, expected {STOCK_CRC:#010x}")
-        # the used size of the stock file is fixed (the golden slot holds 0x00
-        # after it, up to the page end), so it is not trimmed
-    else:
-        if not prog.startswith(OUR_HEADER):
+        return assemble(bios1, boar1, p, ours=False)
+    return assemble(bios1, boar1, prog, ours=True)
+
+
+def official_parts(data: bytes):
+    """(bios1, boar1, stock_prog) from Divoom's official update file, after
+    checking it is the known 21059 layout and content; OtaError otherwise."""
+    if len(data) != OFFICIAL_SIZE:
+        raise OtaError(f"official file is {len(data)} bytes, expected {OFFICIAL_SIZE} (version 21059): "
+                       f"truncated, or another file")
+    trailer = data[-OFFICIAL_TRAILER:]
+    if trailer[5:5 + len(OFFICIAL_MAGIC)] != OFFICIAL_MAGIC:
+        raise OtaError(f"official file has no {OFFICIAL_MAGIC.decode()} trailer: not a Divoom update file")
+    bios1 = data[:BIOS1_SIZE]
+    boar1 = data[BIOS1_SIZE:OFFICIAL_PROG_OFF]
+    p = data[OFFICIAL_PROG_OFF:OFFICIAL_PROG_OFF + STOCK_USED]
+    if not p.startswith(STOCK_HEADER):
+        raise OtaError(f"official file {OFFICIAL_PROG_OFF:#x} does not start with {STOCK_HEADER.decode()}")
+    if zlib.crc32(p) != STOCK_CRC:
+        raise OtaError(f"official file stock PROG CRC32 {zlib.crc32(p):#010x}, expected {STOCK_CRC:#010x}")
+    # the stock updater rewrites stage 1 from this BIOS1 and our firmware is
+    # built and checked against exactly this one: refuse any other
+    got = hashlib.sha256(bios1).hexdigest()
+    if got != OFFICIAL_BIOS1_SHA256:
+        raise OtaError(f"official file BIOS1 SHA-256 {got} is not the known 21059 BIOS1 "
+                       f"{OFFICIAL_BIOS1_SHA256}: our firmware is only checked against that one; refusing")
+    got = hashlib.sha256(boar1).hexdigest()
+    if got != OFFICIAL_BOAR1_SHA256:
+        raise OtaError(f"official file BOAR1 SHA-256 {got} is not the known 21059 BOAR1 "
+                       f"{OFFICIAL_BOAR1_SHA256}; refusing")
+    return bios1, boar1, p
+
+
+def official_version(data: bytes):
+    """The version in the trailer (u16 after its first byte), or None."""
+    if len(data) < OFFICIAL_TRAILER:
+        return None
+    return struct.unpack_from("<H", data, len(data) - OFFICIAL_TRAILER + 1)[0]
+
+
+def build_image_official(official: bytes, prog: bytes | None = None, stock: bool = False):
+    """build_image with BIOS1, BOAR1 and the stock PROG from the official file."""
+    if stock == (prog is not None):
+        raise OtaError("give exactly one of a PROG file and --stock")
+    bios1, boar1, p = official_parts(official)
+    return assemble(bios1, boar1, p, ours=False) if stock else assemble(bios1, boar1, prog, ours=True)
+
+
+def assemble(bios1: bytes, boar1: bytes, p: bytes, ours: bool):
+    """BIOS1 + BOAR1 + PROG with the size rules; ours: p is one of our builds."""
+    if ours:
+        if not p.startswith(OUR_HEADER):
             raise OtaError(f"PROG does not start with '{OUR_HEADER.decode()}': not one of our builds")
         # never trimmed: the stock updater zeroes the rest of the last page,
         # so a build whose real last bytes are 0xFF would change (review
         # 2026-11-14); our builds end in BTstack's initialised data, padded with
         # 0x00 to 8 bytes (timebox-ownhost.bin; until plan 20 M8.4 in BBLib2's
         # data window), or in the clock RAM code (BT=0), not 0xFF; checked here
-        if prog.endswith(b"\xff"):
+        if p.endswith(b"\xff"):
             raise OtaError("PROG ends with 0xFF: the stock updater would write 0x00 over those "
                            "bytes up to the page end; refusing (an unpadded build/timebox*.bin "
                            "never ends in 0xFF)")
-        p = prog
+    # else the stock program: its used size is fixed (the golden slot holds
+    # 0x00 after it, up to the page end), so it is not trimmed
     # the last page quirk: total size % 256 must not be 0
     if (len(bios1) + len(boar1) + len(p)) % PAGE == 0:
         p = p + b"\xff"
@@ -641,19 +732,32 @@ def cmd_abort(a) -> int:
         close()
 
 
+def describe_official(data: bytes) -> str:
+    sha1 = hashlib.sha1(data).hexdigest()
+    ver = OFFICIAL_SHA1.get(sha1)
+    return f"SHA-1 {sha1} " + (f"(known: Divoom's {ver} file)" if ver else "(not a known file)")
+
+
 def cmd_image(a) -> int:
-    if not a.golden:
-        print("bt-ota.py: no flash dump: give --golden, set TIMEBOX_DUMP, or keep exactly one "
-              "dumps/timebox-*-golden.bin (tools/dump-flash.sh)", file=sys.stderr)
-        return 2
+    golden_path = None
+    if not a.official:
+        golden_path = a.golden or (str(DEFAULT_GOLDEN) if DEFAULT_GOLDEN else None)
+        if not golden_path:
+            print("bt-ota.py: no flash dump: give --golden or --official, set TIMEBOX_DUMP, or keep "
+                  "exactly one dumps/timebox-*-golden.bin (tools/dump-flash.sh)", file=sys.stderr)
+            return 2
     try:
-        golden = Path(a.golden).read_bytes()
+        source = Path(a.official or golden_path).read_bytes()
         prog = Path(a.prog).read_bytes() if a.prog else None
     except OSError as e:
         print(f"bt-ota: cannot read an input file: {e}")
         return 2
     try:
-        image, p = build_image(golden, prog, stock=a.stock)
+        if a.official:
+            print(f"bt-ota: official file {a.official}: {len(source)} bytes, {describe_official(source)}")
+            image, p = build_image_official(source, prog, stock=a.stock)
+        else:
+            image, p = build_image(source, prog, stock=a.stock)
     except OtaError as e:
         print(f"bt-ota: {e}")
         return 1
@@ -664,6 +768,88 @@ def cmd_image(a) -> int:
     if a.expect_out:
         Path(a.expect_out).write_bytes(expected_slot(p))
         print(f"bt-ota: expected slot image {a.expect_out}: {PROG_MAX:#x} bytes")
+    return 0
+
+
+def http_get(url: str, data: bytes | None = None, headers=None) -> bytes:
+    """GET (or POST with data), at most FETCH_MAX bytes; OtaError on any failure."""
+    # imported here: urllib pulls in ssl, which only fetch needs
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            body = r.read(FETCH_MAX + 1)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OtaError(f"{url}: {e}")
+    if len(body) > FETCH_MAX:
+        raise OtaError(f"{url}: more than {FETCH_MAX} bytes, not an update file")
+    return body
+
+
+def cmd_fetch(a) -> int:
+    out = Path(a.out)
+    if out.exists():
+        print(f"bt-ota: {out} exists: refusing to overwrite it (give another --out)")
+        return 1
+    api = os.environ.get("BT_OTA_API", API_BASE).rstrip("/")
+    files = os.environ.get("BT_OTA_FILES", FILES_BASE).rstrip("/")
+    url = f"{api}/GetUpdateFileV3"
+    query = {"Hardware": a.hardware, "IsTest": False, "Language": "EN", "UpdateFlag": 2}
+    print(f"bt-ota: asking {url} for the update file of hardware {a.hardware} (no login)")
+    try:
+        answer = json.loads(http_get(url, json.dumps(query).encode(),
+                                     {"Content-Type": "application/json"}))
+    except (OtaError, ValueError) as e:
+        print(f"bt-ota: the update service did not answer usefully: {e}")
+        return 1
+    if not isinstance(answer, dict):
+        print(f"bt-ota: unexpected answer: {answer!r}")
+        return 1
+    if answer.get("ReturnCode") != 0:
+        print(f"bt-ota: the update service refused: ReturnCode {answer.get('ReturnCode')!r}"
+              + (f", {answer.get('ReturnMessage')!r}" if answer.get("ReturnMessage") else ""))
+        return 1
+    file_id, sha1, ver = answer.get("FileId"), answer.get("Sha1"), answer.get("Version")
+    try:
+        explain = base64.b64decode(answer.get("Explain") or "", validate=True).decode("utf-8", "replace")
+    except (ValueError, TypeError):
+        explain = str(answer.get("Explain"))         # not base64: show it as it came
+    print(f"bt-ota: answer: version {ver}, file id {file_id}, SHA-1 {sha1}, explain {explain!r}")
+    # the file id becomes part of a URL: only the plain path form the service uses
+    if not isinstance(file_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", file_id) \
+            or ".." in file_id:
+        print(f"bt-ota: unexpected file id {file_id!r}: not downloaded")
+        return 1
+    if not isinstance(sha1, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha1):
+        print(f"bt-ota: unexpected SHA-1 {sha1!r}: not downloaded")
+        return 1
+    url = f"{files}/{file_id}"
+    print(f"bt-ota: downloading {url}")
+    try:
+        data = http_get(url)
+    except OtaError as e:
+        print(f"bt-ota: download failed: {e}")
+        return 1
+    got = hashlib.sha1(data).hexdigest()
+    if got != sha1.lower():
+        print(f"bt-ota: the file's SHA-1 is {got}, the service said {sha1.lower()}: not saved")
+        return 1
+    try:
+        with open(out, "xb") as fh:           # never over a file that appeared meanwhile
+            fh.write(data)
+    except OSError as e:
+        print(f"bt-ota: cannot save {out}: {e}")
+        return 1
+    print(f"bt-ota: saved {out}: {len(data)} bytes, {describe_official(data)}, trailer version "
+          f"{official_version(data)}")
+    try:
+        official_parts(data)
+    except OtaError as e:
+        print(f"bt-ota: NOT usable by `image --official`: {e}")
+        return 1
+    print(f"bt-ota: usable: BIOS1, BOAR1 and the stock PROG are the known 21059 parts; next: "
+          f"bt-ota.py image --official {out} ...")
     return 0
 
 
@@ -735,11 +921,18 @@ def build_parser():
     p = sub.add_parser("image", help="build the update image offline")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--prog", metavar="PATH", help="one of our PROG builds (TIMEBOX custom PROG)")
-    g.add_argument("--stock", action="store_true", help="the golden stock PROG")
-    p.add_argument("--golden", default=str(DEFAULT_GOLDEN) if DEFAULT_GOLDEN else None, metavar="DUMP",
+    g.add_argument("--stock", action="store_true",
+                   help="the stock PROG (from the dump or the official file)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--golden", default=None, metavar="DUMP",
                    help="the clock's flash dump (default: $TIMEBOX_DUMP or the one dumps/timebox-*-golden.bin)")
+    g.add_argument("--official", default=None, metavar="FILE",
+                   help="Divoom's official 21059 update file instead of a dump (see fetch)")
     p.add_argument("--out", required=True, metavar="IMAGE")
     p.add_argument("--expect-out", metavar="SLOTIMG", help="write the PROG slot expected after the install")
+    p = sub.add_parser("fetch", help="download Divoom's official update file and check it")
+    p.add_argument("--out", required=True, metavar="FILE", help="where to save it (never overwritten)")
+    p.add_argument("--hardware", type=int, default=21, help="product flag (default 21, Timebox Evo)")
     p = sub.add_parser("install", help="install an image through the stock updater (needs --yes)")
     addr(p)
     p.add_argument("image", metavar="IMAGE")
@@ -757,7 +950,8 @@ def main(argv=None) -> int:
         ap.error("--addr: aa:bb:cc:dd:ee:ff")
     if a.cmd == "install" and (a.pace_ms < 0 or not 0 < a.ver < 0x10000):
         ap.error("--pace-ms >= 0 and 0 < --ver < 65536")
-    return {"info": cmd_info, "abort": cmd_abort, "image": cmd_image, "install": cmd_install}[a.cmd](a)
+    return {"info": cmd_info, "abort": cmd_abort, "image": cmd_image, "fetch": cmd_fetch,
+            "install": cmd_install}[a.cmd](a)
 
 
 if __name__ == "__main__":
