@@ -1,0 +1,317 @@
+diff --git a/main.c b/main.c
+index fda977d..8aab406 100644
+--- a/main.c
++++ b/main.c
+@@ -11,6 +11,8 @@
+ 
+ #include "pico/stdlib.h"
+ #include "hardware/spi.h"
++#include "hardware/uart.h"
++#include "hardware/irq.h"
+ #include "tusb.h"
+ #include "serprog.h"
+ 
+@@ -22,9 +24,44 @@
+ #define SPI_MISO    4
+ #define SPI_MOSI    3
+ #define SPI_SCK     2
++#define FLASH_WP    6           // Flash pin 3 (WP#/IO2), driven high
++#define FLASH_HOLD  7           // Flash pin 7 (HOLD#/IO3), driven high
++#define TARGET_RST  1           // AK1052 pin 3 (RESET, active low): held low while we own the bus
++
++static void hold_target_reset(bool hold)
++{
++    gpio_init(TARGET_RST);
++    gpio_set_pulls(TARGET_RST, 0, 0);
++    if (hold) {
++        gpio_put(TARGET_RST, 0);
++        gpio_set_dir(TARGET_RST, GPIO_OUT);
++    }
++    // released: left as an input, the board's own reset circuit takes over
++}
++
++// Session state: true while flashrom has the pins (GP1 holds the target in
++// reset). If the host sends nothing for SESSION_IDLE_US with the pins
++// enabled, everything is released (see wait_for_read), so a crashed
++// or aborted flashrom can never leave the target stuck in reset.
++#define SESSION_IDLE_US 5000000
++static bool spi_on;
++static uint64_t last_host_us;
+ 
+ static void enable_spi(uint baud)
+ {
++    // Hold the target MCU in reset before touching the shared SPI lines
++    hold_target_reset(true);
++    sleep_ms(10);
++    spi_on = true;
++
++    // Drive WP# and HOLD# high (inactive) before selecting the chip
++    gpio_init(FLASH_WP);
++    gpio_put(FLASH_WP, 1);
++    gpio_set_dir(FLASH_WP, GPIO_OUT);
++    gpio_init(FLASH_HOLD);
++    gpio_put(FLASH_HOLD, 1);
++    gpio_set_dir(FLASH_HOLD, GPIO_OUT);
++
+     // Setup chip select GPIO
+     gpio_init(SPI_CS);
+     gpio_put(SPI_CS, 1);
+@@ -51,8 +88,18 @@ static void disable_spi()
+     gpio_set_pulls(SPI_MOSI, 0, 0);
+     gpio_set_pulls(SPI_SCK, 0, 0);
+ 
++    // Release WP# and HOLD# the same way
++    gpio_init(FLASH_WP);
++    gpio_init(FLASH_HOLD);
++    gpio_set_pulls(FLASH_WP, 0, 0);
++    gpio_set_pulls(FLASH_HOLD, 0, 0);
++
+     // Disable SPI peripheral
+     spi_deinit(SPI_IF);
++
++    // Bus released: let the target MCU run again
++    hold_target_reset(false);
++    spi_on = false;
+ }
+ 
+ static inline void cs_select(uint cs_pin)
+@@ -69,11 +116,119 @@ static inline void cs_deselect(uint cs_pin)
+     asm volatile("nop \n nop \n nop"); // FIXME
+ }
+ 
++// ---- Target UART0 link: GP9 (UART1 RX) <-> second USB serial port <-> GP8 (UART1 TX)
++// TX0 of the AK1052 is also its GPIO6 boot strap (low at power-up = USB boot),
++// so GP9 gets a pull-up before anything else and never a pull-down.
++#define LOG_UART    uart1
++#define LOG_RX_PIN  9
++#define LOG_TX_PIN  8           // host -> target UART0 RX (command link for the updater)
++#define LOG_BAUD    115200
++#define LOG_ITF     1
++#define LOG_BUF     8192        // power of two
++
++static uint8_t log_buf[LOG_BUF];
++static volatile uint32_t log_head, log_tail;
++
++static void log_uart_irq(void)
++{
++    while (uart_is_readable(LOG_UART)) {
++        uint8_t c = (uint8_t) uart_get_hw(LOG_UART)->dr;
++        uint32_t next = (log_head + 1) & (LOG_BUF - 1);
++        if (next != log_tail) {             // drop on overflow
++            log_buf[log_head] = c;
++            log_head = next;
++        }
++    }
++}
++
++static void log_init(void)
++{
++    gpio_init(LOG_RX_PIN);
++    gpio_set_pulls(LOG_RX_PIN, true, false);
++    uart_init(LOG_UART, LOG_BAUD);
++    gpio_set_function(LOG_RX_PIN, GPIO_FUNC_UART);
++    gpio_set_function(LOG_TX_PIN, GPIO_FUNC_UART);   // to the target's RX0 (pin 33)
++    gpio_set_pulls(LOG_RX_PIN, true, false);
++    irq_set_exclusive_handler(UART1_IRQ, log_uart_irq);
++    irq_set_enabled(UART1_IRQ, true);
++    uart_set_irq_enables(LOG_UART, true, false);
++}
++
++// Forward buffered log bytes to the host; drop them if no one has the port open
++static void log_pump(void)
++{
++    while (log_tail != log_head) {
++        uint32_t head = log_head;
++        uint32_t n = (head >= log_tail ? head : LOG_BUF) - log_tail;
++        if (tud_cdc_n_connected(LOG_ITF)) {
++            uint32_t room = tud_cdc_n_write_available(LOG_ITF);
++            if (room == 0)
++                break;
++            if (n > room)
++                n = room;
++            tud_cdc_n_write(LOG_ITF, &log_buf[log_tail], n);
++        }
++        log_tail = (log_tail + n) & (LOG_BUF - 1);
++    }
++    tud_cdc_n_write_flush(LOG_ITF);
++
++    // Host -> target: forward what the host wrote to the log port, without
++    // blocking (only as much as the UART TX FIFO accepts right now)
++    while (tud_cdc_n_available(LOG_ITF) && uart_is_writable(LOG_UART)) {
++        uint8_t c;
++        if (tud_cdc_n_read(LOG_ITF, &c, 1) != 1)
++            break;
++        uart_putc_raw(LOG_UART, (char) c);
++    }
++}
++
++// Host changed the baud rate of the log port: follow it on the UART
++void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding)
++{
++    if (itf == LOG_ITF && coding->bit_rate)
++        uart_set_baudrate(LOG_UART, coding->bit_rate);
++}
++
++// Pin state 3 (local extension): the target's TX0 / GPIO6 boot strap held
++// low through GP9 for STRAP_LOW_US, so a target reset in that window boots
++// the AK1052 ROM's USB mass boot (strap level inferred from its pull-up).
++// GP9 drives at the weakest strength: the target drives TX0 high again once
++// stage 1 opens UART0 (about 0.3 s after reset), and the overlap must stay
++// short and weak. Released by the timer or by any other pin state.
++#define STRAP_LOW_US 400000
++static uint64_t strap_until;
++
++static void strap_release(void)
++{
++    gpio_set_dir(LOG_RX_PIN, GPIO_IN);
++    gpio_set_function(LOG_RX_PIN, GPIO_FUNC_UART);
++    gpio_set_pulls(LOG_RX_PIN, true, false);
++    strap_until = 0;
++}
++
++static void strap_low(void)
++{
++    gpio_put(LOG_RX_PIN, 0);
++    gpio_set_drive_strength(LOG_RX_PIN, GPIO_DRIVE_STRENGTH_2MA);
++    gpio_set_function(LOG_RX_PIN, GPIO_FUNC_SIO);
++    gpio_set_dir(LOG_RX_PIN, GPIO_OUT);
++    strap_until = time_us_64() + STRAP_LOW_US;
++}
++
+ static void wait_for_read(void)
+ {
+-    do
++    for (;;) {
+         tud_task();
+-    while (!tud_cdc_n_available(CDC_ITF));
++        log_pump();
++        if (strap_until && time_us_64() > strap_until)
++            strap_release();
++        if (tud_cdc_n_available(CDC_ITF)) {
++            last_host_us = time_us_64();
++            return;
++        }
++        if (spi_on && time_us_64() - last_host_us > SESSION_IDLE_US)
++            disable_spi();     // host silent: release the target
++    }
+ }
+ 
+ static inline void readbytes_blocking(void *b, uint32_t len)
+@@ -98,6 +253,7 @@ static void wait_for_write(void)
+ {
+     do {
+         tud_task();
++        log_pump();
+     } while (!tud_cdc_n_write_available(CDC_ITF));
+ }
+ 
+@@ -119,7 +275,7 @@ static inline void sendbyte_blocking(uint8_t b)
+ 
+ static void command_loop(void)
+ {
+-    uint baud = spi_get_baudrate(SPI_IF);
++    uint baud = SPI_BAUD;   // SPI block is held in reset until enable_spi
+ 
+     for (;;) {
+         switch (readbyte_blocking()) {
+@@ -226,11 +382,27 @@ static void command_loop(void)
+                 break;
+             }
+         case S_CMD_S_PIN_STATE:
+-            if (readbyte_blocking())
+-                enable_spi(baud);
+-            else
+-                disable_spi();
+-            sendbyte_blocking(S_ACK);
++            {
++                // 1: enable (flashrom), 0: release everything,
++                // 2: local extension, hold the target reset only (GP1 low,
++                //    SPI pins stay released), for measuring the reset line
++                // 3: local extension, TX0 boot strap low for STRAP_LOW_US
++                uint8_t state = readbyte_blocking();
++                if (strap_until)
++                    strap_release();
++                if (state == 3) {
++                    strap_low();
++                } else if (state == 1) {
++                    enable_spi(baud);
++                } else if (state == 2) {
++                    disable_spi();
++                    hold_target_reset(true);
++                    spi_on = true;     // idle auto-release applies
++                } else {
++                    disable_spi();
++                }
++                sendbyte_blocking(S_ACK);
++            }
+             break;
+         default:
+             sendbyte_blocking(S_NAK);
+@@ -243,10 +415,13 @@ static void command_loop(void)
+ 
+ int main()
+ {
++    // First: pull-up on the target's TX0 / boot strap line
++    log_init();
+     // Setup USB
+     tusb_init();
+-    // Setup PL022 SPI
+-    enable_spi(SPI_BAUD);
++    // Start with every line released (flash is in circuit): the target runs
++    // normally until flashrom enables the pins (S_CMD_S_PIN_STATE 1)
++    disable_spi();
+ 
+     command_loop();
+ }
+diff --git a/tusb_config.h b/tusb_config.h
+index de4c7c5..90de653 100644
+--- a/tusb_config.h
++++ b/tusb_config.h
+@@ -100,7 +100,7 @@
+ #define TUD_OPT_RP2040_USB_DEVICE_UFRAME_FIX 0
+ 
+ //------------- CLASS -------------//
+-#define CFG_TUD_CDC               1
++#define CFG_TUD_CDC               2   // 0: serprog, 1: UART0 log from the target (GP9)
+ #define CFG_TUD_MSC               0
+ #define CFG_TUD_HID               0
+ #define CFG_TUD_MIDI              0
+diff --git a/usb_descriptors.c b/usb_descriptors.c
+index 895111e..2a86ace 100644
+--- a/usb_descriptors.c
++++ b/usb_descriptors.c
+@@ -76,6 +76,8 @@ enum
+ {
+   ITF_NUM_CDC_0 = 0,
+   ITF_NUM_CDC_0_DATA,
++  ITF_NUM_CDC_1,
++  ITF_NUM_CDC_1_DATA,
+   ITF_NUM_TOTAL
+ };
+ 
+@@ -120,6 +122,9 @@ uint8_t const desc_fs_configuration[] =
+ 
+   // 1st CDC: Interface number, string index, EP notification address and size, EP data address (out, in) and size.
+   TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_0, 4, EPNUM_CDC_0_NOTIF, 8, EPNUM_CDC_0_OUT, EPNUM_CDC_0_IN, 64),
++
++  // 2nd CDC: target UART0 log (receive only, from GP9)
++  TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_1, 5, EPNUM_CDC_1_NOTIF, 8, EPNUM_CDC_1_OUT, EPNUM_CDC_1_IN, 64),
+ };
+ 
+ #if TUD_OPT_HIGH_SPEED
+@@ -130,6 +135,7 @@ uint8_t const desc_hs_configuration[] =
+ 
+   // 1st CDC: Interface number, string index, EP notification address and size, EP data address (out, in) and size.
+   TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_0, 4, EPNUM_CDC_0_NOTIF, 8, EPNUM_CDC_0_OUT, EPNUM_CDC_0_IN, 512),
++  TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_1, 5, EPNUM_CDC_1_NOTIF, 8, EPNUM_CDC_1_OUT, EPNUM_CDC_1_IN, 512),
+ };
+ #endif
+ 
+@@ -160,6 +166,7 @@ char const* string_desc_arr [] =
+   "TinyUSB Device",              // 2: Product
+   "123456",                      // 3: Serials, should use chip ID
+   "TinyUSB CDC",                 // 4: CDC Interface
++  "Timebox UART0 log",           // 5: second CDC: target UART0 on GP9
+ };
+ 
+ static uint16_t _desc_str[32];

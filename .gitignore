@@ -1,0 +1,32 @@
+# Your clock's flash dump and everything taken from it are the vendor's
+# firmware: keep them out of git (and never publish them).
+dumps/
+analysis/files/
+analysis/audio/voice/*.mp3
+
+# Build output
+firmware/build/
+app/android/.gradle/
+app/android/app/build/
+app/android/build/
+app/android/local.properties
+app/android/.kotlin/
+
+# Upstream clones fetched by hand or by the tools (see tools/UPSTREAM.md)
+tools/pico-sdk/
+tools/pico-serprog-kukrimate/
+tools/pico-serprog-stacksmashing/
+tools/debugprobe/
+tools/build-serprog/
+tools/*.uf2
+tools/dongle/deps/
+tools/dongle/build/
+
+# Bluetooth session logs and phone snoop logs hold link keys and addresses in
+# plain text: keep them in a folder of their own outside the repository.
+*.btsnoop
+
+# Python
+__pycache__/
+*.pyc
+.venv/

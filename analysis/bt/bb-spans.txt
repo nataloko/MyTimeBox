@@ -1,0 +1,23 @@
+# BBLib2's ranges (Bluetooth stage 0): the vendor ranges the BT=1 image
+# carried at their original CPU addresses until plan 20 M8.4, when BBLib2
+# left the tree and this file moved here from firmware/bt/
+# (analysis/bt/01-controller.md 2.1, 2.10, 3.2; analysis/bt/00-plan.md
+# stage 0). The bytes are never committed: the stock PROG at flash 0x6C0000
+# (= CPU 0x200000) of the user's own dump has them. Readers now:
+# firmware/check.py section 15b, the clean room search (no 24 byte window of
+# these ranges in any image, the dump bytes checked against the SHA-256
+# below), and tools/bt-regscan.py --spans. Until plan 20 M8.4
+# tools/bt-assemble.py built the BT=1 image's ranges from it.
+#
+# kind   start     end (excl.)  SHA-256 of the dump bytes                                         what
+#   span:  vendor bytes copied from the dump (linker sections .bb_<start>)
+#   thunk: our own code (firmware/bt/bb_thunks.S until plan 20 M8.4); its 8 bytes must equal the dump
+thunk  0x200044  0x20004c  8079371754f3cbd742c6d0f6bf7d56aecfb32bc6f34e89806665961b76fa4ebc  ldr pc to stage 1 rt_udiv 0x8009AC
+thunk  0x200058  0x200060  71ef04b0e90aedbb8e88f600628f481d238799cce10d7fa7fe5ebdc65fc608f2  ldr pc to stage 1 memcpy 0x800884
+span   0x240294  0x24069c  6a60b7dba68bef91f4fe6d6456a64da940939ad36941d30c209cacaea542c943  public API wrappers (init, destroy, set_param, tuning)
+span   0x242af4  0x258a4c  2ff35040aaca0a49a15bcb82f1123856200ead786b54a66068a2b17a9f4c47f1  controller core (LMP, LL, RF init, ADPLL, pools)
+span   0x25d7e0  0x25debc  656c78f986f74f99bd11848988355ca3f61419588947566773e379c5c6b9b589  buffer pools, SSP key helpers
+span   0x2695bc  0x26b998  70cb0c8e31e049ba14152dc0e6e467c58b35eb5be06dfc660b75c1992960455c  P-192, SHA-256, ARM libc helpers
+thunk  0x26ef70  0x26ef78  f5af88aade3589c7d911f3fc110cc6bdedf44b702a3b06c022887fc5a68fe587  ldr pc to stage 1 memcpy_blocks 0x80093C
+span   0x28336c  0x2890a8  ace2fa03d46d9f461d66e35fae7f6437e406fb519351d6a185bf13efdf2770db  IRQ 9 handler 0x287550, HCI parser, process 0x288718
+span   0x2c4a00  0x2cea98  fc628463d25bc14ab31e82fa6ee6fdcee416a4f7ff373b5b88a0da2efa7357f0  constant data window (trace tags, slot tables, SAFER+, P-192, SHA-256 K); whole window, trimmed later

@@ -1,0 +1,13 @@
+diff --git a/firmware/third_party/btstack/src/l2cap.c b/firmware/third_party/btstack/src/l2cap.c
+index 0c56a90..2793545 100644
+--- a/firmware/third_party/btstack/src/l2cap.c
++++ b/firmware/third_party/btstack/src/l2cap.c
+@@ -2054,7 +2054,7 @@ static void l2cap_run_signaling_response(void) {
+         switch (response_code){
+ #ifdef ENABLE_CLASSIC
+             case CONNECTION_REQUEST:
+-                l2cap_send_classic_signaling_packet(handle, CONNECTION_RESPONSE, sig_id, source_cid, 0, result, 0);
++                l2cap_send_classic_signaling_packet(handle, CONNECTION_RESPONSE, sig_id, 0, source_cid, result, 0);
+                 break;
+             case CONFIGURE_REQUEST:
+                 little_endian_store_16(buffer, 0, source_cid);

@@ -1,0 +1,10 @@
+# Bluedroid (AOSP / Open Interface) SBC decoder, vendored
+
+- Upstream: BTstack (https://github.com/bluekitchen/btstack) release tag `v1.8.3`, commit `51e11ce` (2026-10-23), directory `3rd-party/bluedroid/decoder/` (`include/`, `srce/`, `Makefile.inc`). This is the fixed-point SBC decoder BTstack itself wraps (`src/classic/btstack_sbc_decoder_bluedroid.c`).
+- Licence: **Apache License 2.0**, as stated in every source header (Copyright The Android Open Source Project, Open Interface North America). The BTstack core licence (personal, non-commercial use) does not apply to these files; it applies to BTstack's own `src/`, which stage 2 will vendor from the same release.
+- Why this decoder: `analysis/bt/04-a2dp-audio.md` §2 (decision D1) and `analysis/bt/00-plan.md`.
+- Local changes (Bluetooth stage 3, `firmware/README.md` "Bluetooth stage 3"; `git diff` of these files against the vendoring commit 1f65155 shows them exactly):
+  1. `srce/decoder-private.c`: `OI_Codec_Copyright` declared `const OI_CHAR * const` (was `const OI_CHAR *`). The decoder reset stores it in its context, so it is linked, and as a writable pointer it was 4 bytes of `.data`, which this firmware cannot have (nothing copies `.data` to RAM; the linker script refuses it). Nothing writes it.
+- Not built: `srce/oi_codec_version.c` (a version string in `.data`, never called).
+- Not changed but worth knowing: `OI_CODEC_SBC_DecoderReset` does not clear the synthesis history or its offset; the caller must (BTstack's wrapper clears its state first). `firmware/drivers/sbcdec.c` zeroes the context and the data block before every reset, otherwise the first frame of a stream decodes against whatever the heap block held.
+- How it is built: `firmware/build.sh` (ARM state, `-mcpu=arm926ej-s -marm -O2`, warnings as errors with no exception: it builds clean); `firmware/check.sh` builds the same files for the host (`-O2 -Wall -Wextra -Werror`). `firmware/check.py` section 10 checks that every decoder function in the image is ARM code and that no decoder object has writable data.

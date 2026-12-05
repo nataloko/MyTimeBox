@@ -1,0 +1,30 @@
+// timebox.gatt: the LE GATT database of Bluetooth stage 2 (README
+// "Bluetooth stage 2", analysis/bt/07-stage2-plan.md section 3.4, D7) and
+// stage 6 (plan 13, README "Bluetooth stage 6"): its final layout. The device
+// name is dynamic since plan 14 D3 (TimeBox-Dev-XXXX from the unit's address,
+// bt_host.c le_read); its handles are unchanged.
+// build.sh turns it into build/bt/timebox_gatt.h with BTstack's
+// tool/compile_gatt.py. GAP service: the device name (D6) and appearance 0
+// (unknown; the speaker value comes with stage 6). GATT service with
+// Service Changed (indicate) and without a Database Hash characteristic,
+// so the generator needs no crypto package and gives the same bytes on
+// every build. Keep the order: a phone caches the handles of a bonded
+// device (plan 13 F10, R5).
+//
+// The app service (plan 13 section 3.1), 128 bit UUIDs of our own:
+//   command 9464d101-...: one text line per write, encrypted link only
+//   reply   9464d102-...: the reply lines by notification; writing its
+//           CCCD needs an encrypted link
+// The key size flag is what makes BTstack check the encryption
+// (att_db.c att_validate_security: WRITE_ENCRYPTED alone checks nothing).
+
+PRIMARY_SERVICE, GAP_SERVICE
+CHARACTERISTIC, GAP_DEVICE_NAME, READ | DYNAMIC,
+CHARACTERISTIC, GAP_APPEARANCE, READ, 00 00
+
+PRIMARY_SERVICE, GATT_SERVICE
+CHARACTERISTIC, GATT_SERVICE_CHANGED, INDICATE | DYNAMIC,
+
+PRIMARY_SERVICE, 9464d100-3fef-428c-ba6d-bc2a21fc4aeb
+CHARACTERISTIC, 9464d101-3fef-428c-ba6d-bc2a21fc4aeb, WRITE | WRITE_WITHOUT_RESPONSE | DYNAMIC | WRITE_ENCRYPTED | ENCRYPTION_KEY_SIZE_16,
+CHARACTERISTIC, 9464d102-3fef-428c-ba6d-bc2a21fc4aeb, NOTIFY | DYNAMIC | WRITE_ENCRYPTED | ENCRYPTION_KEY_SIZE_16,
