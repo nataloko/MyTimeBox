@@ -1,0 +1,393 @@
+diff --git a/firmware/third_party/helix-mp3/pub/mp3dec.h b/firmware/third_party/helix-mp3/pub/mp3dec.h
+index cd6c2da..0daadb2 100644
+--- a/firmware/third_party/helix-mp3/pub/mp3dec.h
++++ b/firmware/third_party/helix-mp3/pub/mp3dec.h
+@@ -76,7 +76,9 @@ extern "C" {
+ #define MAINBUF_SIZE	1940
+ 
+ #define MAX_NGRAN		2		/* max granules */
+-#define MAX_NCHAN		2		/* max channels */
++#ifndef MAX_NCHAN
++#define MAX_NCHAN		1		/* max channels (local change: 2 upstream; mono only, see UPSTREAM.md) */
++#endif
+ #define MAX_NSAMP		576		/* max samples per channel, per granule */
+ 
+ /* map to 0,1,2 to make table indexing easier */
+diff --git a/firmware/third_party/helix-mp3/real/assembly.h b/firmware/third_party/helix-mp3/real/assembly.h
+index 5c25144..852ae50 100644
+--- a/firmware/third_party/helix-mp3/real/assembly.h
++++ b/firmware/third_party/helix-mp3/real/assembly.h
+@@ -318,6 +318,21 @@ static __inline int MULSHIFT32(int x, int y)
+ 	return y;
+ }
+ 
++/* timebox port (see UPSTREAM.md): the C polyphase filter (polyphase.c) needs
++ * Word64, MADD64 and SAR64, which this branch did not define; GCC emits
++ * SMLAL for the multiply-accumulate on ARMv5TE */
++typedef long long Word64;
++
++static __inline Word64 MADD64(Word64 sum64, int x, int y)
++{
++	return sum64 + (Word64)x * (Word64)y;
++}
++
++static __inline Word64 SAR64(Word64 x, int n)
++{
++	return x >> n;
++}
++
+ #endif
+ 
+ static __inline int FASTABS(int x) 
+@@ -414,6 +429,55 @@ static __inline Word64 SAR64(Word64 x, int n)
+ 	return (x >> n);
+ }
+ 
++#elif defined(__GNUC__)
++
++/* timebox port (see UPSTREAM.md): portable C for the host build of the
++ * tests (x86-64 GCC); same results as the ARM path (MULSHIFT32 = the high
++ * word of the 64 bit product, as SMULL) */
++typedef long long Word64;
++
++static __inline int MULSHIFT32(int x, int y)
++{
++	return (int)(((Word64)x * (Word64)y) >> 32);
++}
++
++static __inline int FASTABS(int x)
++{
++	int sign;
++
++	sign = x >> (sizeof(int) * 8 - 1);
++	x ^= sign;
++	x -= sign;
++
++	return x;
++}
++
++static __inline int CLZ(int x)
++{
++	int numZeros;
++
++	if (!x)
++		return (sizeof(int) * 8);
++
++	numZeros = 0;
++	while (!(x & 0x80000000)) {
++		numZeros++;
++		x <<= 1;
++	}
++
++	return numZeros;
++}
++
++static __inline Word64 MADD64(Word64 sum64, int x, int y)
++{
++	return sum64 + (Word64)x * (Word64)y;
++}
++
++static __inline Word64 SAR64(Word64 x, int n)
++{
++	return x >> n;
++}
++
+ #else
+ 
+ #error Unsupported platform in assembly.h
+diff --git a/firmware/third_party/helix-mp3/real/bitstream.c b/firmware/third_party/helix-mp3/real/bitstream.c
+index 608c39c..9e2cbc5 100644
+--- a/firmware/third_party/helix-mp3/real/bitstream.c
++++ b/firmware/third_party/helix-mp3/real/bitstream.c
+@@ -242,8 +242,9 @@ int UnpackFrameHeader(MP3DecInfo *mp3DecInfo, unsigned char *buf)
+ 	fh->origFlag =   (buf[3] >> 2) & 0x01;
+ 	fh->emphasis =   (buf[3] >> 0) & 0x03;
+ 
+-	/* check parameters to avoid indexing tables with bad values */
+-	if (fh->srIdx == 3 || fh->layer == 4 || fh->brIdx == 15)
++	/* check parameters to avoid indexing tables with bad values; local change: no
++	 * frame with more channels than MAX_NCHAN, which sizes the decoder's buffers */
++	if (fh->srIdx == 3 || fh->layer == 4 || fh->brIdx == 15 || (fh->sMode != Mono && MAX_NCHAN < 2))
+ 		return -1;
+ 
+ 	fh->sfBand = &sfBandTable[fh->ver][fh->srIdx];	/* for readability (we reference sfBandTable many times in decoder) */
+diff --git a/firmware/third_party/helix-mp3/real/coder.h b/firmware/third_party/helix-mp3/real/coder.h
+index 59ef671..30c4448 100644
+--- a/firmware/third_party/helix-mp3/real/coder.h
++++ b/firmware/third_party/helix-mp3/real/coder.h
+@@ -87,7 +87,11 @@
+ #define BLOCK_SIZE				18
+ #define	NBANDS					32
+ #define MAX_REORDER_SAMPS		((192-126)*3)		/* largest critical band for short blocks (see sfBandTable) */
+-#define VBUF_LENGTH				(17 * 2 * NBANDS)	/* for double-sized vbuf FIFO */
++/* local change (plan 18, UPSTREAM.md): a row of vbuf holds NBANDS values of each channel; upstream
++ * always 2 channels (64), so a build with MAX_NCHAN 1 overran vbuf (sized MAX_NCHAN * VBUF_LENGTH, but
++ * the two halves of the FIFO are needed with any channel count) */
++#define VBUF_ROW				(MAX_NCHAN * NBANDS)
++#define VBUF_LENGTH				(17 * VBUF_ROW)	/* for double-sized vbuf FIFO */
+ 
+ /* additional external symbols to name-mangle for static linking */
+ #define	SetBitstreamPointer	STATNAME(SetBitstreamPointer)
+@@ -251,7 +255,7 @@ typedef struct _ScaleFactorInfo {
+  *   last 15 blocks to shift them down one, a hardware style FIFO)
+  */ 
+ typedef struct _SubbandInfo {
+-	int vbuf[MAX_NCHAN * VBUF_LENGTH];		/* vbuf for fast DCT-based synthesis PQMF - double size for speed (no modulo indexing) */
++	int vbuf[2 * VBUF_LENGTH];		/* vbuf for fast DCT-based synthesis PQMF - double size for speed (no modulo indexing); local change: 2, not MAX_NCHAN */
+ 	int vindex;								/* internal index for tracking position in vbuf */
+ } SubbandInfo;
+ 
+diff --git a/firmware/third_party/helix-mp3/real/dct32.c b/firmware/third_party/helix-mp3/real/dct32.c
+index 990c733..e285bc7 100644
+--- a/firmware/third_party/helix-mp3/real/dct32.c
++++ b/firmware/third_party/helix-mp3/real/dct32.c
+@@ -200,63 +200,63 @@ void FDCT32(int *buf, int *dest, int offset, int oddBlock, int gb)
+ 	buf -= 32;	/* reset */
+ 
+ 	/* sample 0 - always delayed one block */
+-	d = dest + 64*16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
++	d = dest + VBUF_ROW*16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
+ 	s = buf[ 0];				d[0] = d[8] = s;
+     
+ 	/* samples 16 to 31 */
+ 	d = dest + offset + (oddBlock ? VBUF_LENGTH  : 0);
+ 
+-	s = buf[ 1];				d[0] = d[8] = s;	d += 64;
++	s = buf[ 1];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[25] + buf[29];
+-	s = buf[17] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[ 9] + buf[13];		d[0] = d[8] = s;	d += 64;
+-	s = buf[21] + tmp;			d[0] = d[8] = s;	d += 64;
++	s = buf[17] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[ 9] + buf[13];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[21] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[29] + buf[27];
+-	s = buf[ 5];				d[0] = d[8] = s;	d += 64;
+-	s = buf[21] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[13] + buf[11];		d[0] = d[8] = s;	d += 64;
+-	s = buf[19] + tmp;			d[0] = d[8] = s;	d += 64;
++	s = buf[ 5];				d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[21] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[13] + buf[11];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[19] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[27] + buf[31];
+-	s = buf[ 3];				d[0] = d[8] = s;	d += 64;
+-	s = buf[19] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[11] + buf[15];		d[0] = d[8] = s;	d += 64;
+-	s = buf[23] + tmp;			d[0] = d[8] = s;	d += 64;
++	s = buf[ 3];				d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[19] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[11] + buf[15];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[23] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[31];
+-	s = buf[ 7];				d[0] = d[8] = s;	d += 64;
+-	s = buf[23] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[15];				d[0] = d[8] = s;	d += 64;
++	s = buf[ 7];				d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[23] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[15];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 	s = tmp;					d[0] = d[8] = s;
+ 
+ 	/* samples 16 to 1 (sample 16 used again) */
+ 	d = dest + 16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
+ 
+-	s = buf[ 1];				d[0] = d[8] = s;	d += 64;
++	s = buf[ 1];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[30] + buf[25];
+-	s = buf[17] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[14] + buf[ 9];		d[0] = d[8] = s;	d += 64;
+-	s = buf[22] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[ 6];				d[0] = d[8] = s;	d += 64;
++	s = buf[17] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[14] + buf[ 9];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[22] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[ 6];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[26] + buf[30];
+-	s = buf[22] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[10] + buf[14];		d[0] = d[8] = s;	d += 64;
+-	s = buf[18] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[ 2];				d[0] = d[8] = s;	d += 64;
++	s = buf[22] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[10] + buf[14];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[18] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[ 2];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[28] + buf[26];
+-	s = buf[18] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[12] + buf[10];		d[0] = d[8] = s;	d += 64;
+-	s = buf[20] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[ 4];				d[0] = d[8] = s;	d += 64;
++	s = buf[18] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[12] + buf[10];		d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[20] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[ 4];				d[0] = d[8] = s;	d += VBUF_ROW;
+ 
+ 	tmp = buf[24] + buf[28];
+-	s = buf[20] + tmp;			d[0] = d[8] = s;	d += 64;
+-	s = buf[ 8] + buf[12];		d[0] = d[8] = s;	d += 64;
++	s = buf[20] + tmp;			d[0] = d[8] = s;	d += VBUF_ROW;
++	s = buf[ 8] + buf[12];		d[0] = d[8] = s;	d += VBUF_ROW;
+ 	s = buf[16] + tmp;			d[0] = d[8] = s;
+ 
+ 	/* this is so rarely invoked that it's not worth making two versions of the output
+@@ -264,17 +264,17 @@ void FDCT32(int *buf, int *dest, int offset, int oddBlock, int gb)
+ 	 * here we just load, clip, shift, and store on the rare instances that es != 0
+ 	 */
+ 	if (es) {
+-		d = dest + 64*16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
++		d = dest + VBUF_ROW*16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
+ 		s = d[0];	CLIP_2N(s, 31 - es);	d[0] = d[8] = (s << es);
+ 	
+ 		d = dest + offset + (oddBlock ? VBUF_LENGTH  : 0);
+ 		for (i = 16; i <= 31; i++) {
+-			s = d[0];	CLIP_2N(s, 31 - es);	d[0] = d[8] = (s << es);	d += 64;
++			s = d[0];	CLIP_2N(s, 31 - es);	d[0] = d[8] = (s << es);	d += VBUF_ROW;
+ 		}
+ 
+ 		d = dest + 16 + ((offset - oddBlock) & 7) + (oddBlock ? 0 : VBUF_LENGTH);
+ 		for (i = 15; i >= 0; i--) {
+-			s = d[0];	CLIP_2N(s, 31 - es);	d[0] = d[8] = (s << es);	d += 64;
++			s = d[0];	CLIP_2N(s, 31 - es);	d[0] = d[8] = (s << es);	d += VBUF_ROW;
+ 		}
+ 	}
+ }
+diff --git a/firmware/third_party/helix-mp3/real/dequant.c b/firmware/third_party/helix-mp3/real/dequant.c
+index b989b7d..b8bfe7f 100644
+--- a/firmware/third_party/helix-mp3/real/dequant.c
++++ b/firmware/third_party/helix-mp3/real/dequant.c
+@@ -100,6 +100,8 @@ int Dequantize(MP3DecInfo *mp3DecInfo, int gr)
+ 		hi->gb[ch] = DequantChannel(hi->huffDecBuf[ch], di->workBuf, &hi->nonZeroBound[ch], fh, 
+ 			&si->sis[gr][ch], &sfi->sfis[gr][ch], &cbi[ch]);
+ 	}
++	if (MAX_NCHAN < 2)	/* local change: mono only, no stereo processing (UPSTREAM.md) */
++		return 0;
+ 
+ 	/* joint stereo processing assumes one guard bit in input samples
+ 	 * it's extremely rare not to have at least one gb, so if this is the case
+diff --git a/firmware/third_party/helix-mp3/real/dqchan.c b/firmware/third_party/helix-mp3/real/dqchan.c
+index d73ac60..3757f01 100644
+--- a/firmware/third_party/helix-mp3/real/dqchan.c
++++ b/firmware/third_party/helix-mp3/real/dqchan.c
+@@ -50,12 +50,12 @@ typedef int ARRAY3[3];	/* for short-block reordering */
+ static const char preTab[22] = { 0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,2,2,3,3,3,2,0 };
+ 
+ /* pow(2,-i/4) for i=0..3, Q31 format */
+-int pow14[4] = { 
++const int pow14[4] = { 
+ 	0x7fffffff, 0x6ba27e65, 0x5a82799a, 0x4c1bf829
+ };
+ 
+ /* pow(2,-i/4) * pow(j,4/3) for i=0..3 j=0..15, Q25 format */
+-int pow43_14[4][16] = {
++const int pow43_14[4][16] = {
+ {	0x00000000, 0x10000000, 0x285145f3, 0x453a5cdb, /* Q28 */
+ 	0x0cb2ff53, 0x111989d6, 0x15ce31c8, 0x1ac7f203, 
+ 	0x20000000, 0x257106b9, 0x2b16b4a3, 0x30ed74b4, 
+@@ -78,7 +78,7 @@ int pow43_14[4][16] = {
+ };
+ 
+ /* pow(j,4/3) for j=16..63, Q23 format */
+-int pow43[] = {
++const int pow43[] = {
+ 	0x1428a2fa, 0x15db1bd6, 0x1796302c, 0x19598d85, 
+ 	0x1b24e8bb, 0x1cf7fcfa, 0x1ed28af2, 0x20b4582a, 
+ 	0x229d2e6e, 0x248cdb55, 0x26832fda, 0x28800000, 
+@@ -104,13 +104,13 @@ int pow43[] = {
+  * Relative error < 1E-7
+  * Coefs are scaled by 4, 2, 1, 0.5, 0.25
+  */
+-int poly43lo[5] = { 0x29a0bda9, 0xb02e4828, 0x5957aa1b, 0x236c498d, 0xff581859 };
+-int poly43hi[5] = { 0x10852163, 0xd333f6a4, 0x46e9408b, 0x27c2cef0, 0xfef577b4 };
++const int poly43lo[5] = { 0x29a0bda9, 0xb02e4828, 0x5957aa1b, 0x236c498d, 0xff581859 };
++const int poly43hi[5] = { 0x10852163, 0xd333f6a4, 0x46e9408b, 0x27c2cef0, 0xfef577b4 };
+ 
+ /* pow(2, i*4/3) as exp and frac */
+-int pow2exp[8]  = { 14, 13, 11, 10, 9, 7, 6, 5 };
++const int pow2exp[8]  = { 14, 13, 11, 10, 9, 7, 6, 5 };
+ 
+-int pow2frac[8] = {
++const int pow2frac[8] = {
+ 	0x6597fa94, 0x50a28be6, 0x7fffffff, 0x6597fa94, 
+ 	0x50a28be6, 0x7fffffff, 0x6597fa94, 0x50a28be6
+ };
+diff --git a/firmware/third_party/helix-mp3/real/imdct.c b/firmware/third_party/helix-mp3/real/imdct.c
+index b5c0f78..351f6cd 100644
+--- a/firmware/third_party/helix-mp3/real/imdct.c
++++ b/firmware/third_party/helix-mp3/real/imdct.c
+@@ -329,7 +329,7 @@ static __inline void idct9(int *x)
+  *      fastWin[2*j+1] = c(j)*(s(j) - c(j))
+  * format = Q30
+  */
+-int fastWin36[18] = {
++const int fastWin36[18] = {
+ 	0x42aace8b, 0xc2e92724, 0x47311c28, 0xc95f619a, 0x4a868feb, 0xd0859d8c,
+ 	0x4c913b51, 0xd8243ea0, 0x4d413ccc, 0xe0000000, 0x4c913b51, 0xe7dbc161,
+ 	0x4a868feb, 0xef7a6275, 0x47311c28, 0xf6a09e67, 0x42aace8b, 0xfd16d8dd,
+diff --git a/firmware/third_party/helix-mp3/real/polyphase.c b/firmware/third_party/helix-mp3/real/polyphase.c
+index bd331df..1ff3cd5 100644
+--- a/firmware/third_party/helix-mp3/real/polyphase.c
++++ b/firmware/third_party/helix-mp3/real/polyphase.c
+@@ -137,7 +137,7 @@ void PolyphaseMono(short *pcm, int *vbuf, const int *coefBase)
+ 
+ 	/* special case, output sample 16 */
+ 	coef = coefBase + 256;
+-	vb1 = vbuf + 64*16;
++	vb1 = vbuf + VBUF_ROW*16;
+ 	sum1L = rndVal;
+ 
+ 	MC1M(0)
+@@ -153,7 +153,7 @@ void PolyphaseMono(short *pcm, int *vbuf, const int *coefBase)
+ 
+ 	/* main convolution loop: sum1L = samples 1, 2, 3, ... 15   sum2L = samples 31, 30, ... 17 */
+ 	coef = coefBase + 16;
+-	vb1 = vbuf + 64;
++	vb1 = vbuf + VBUF_ROW;
+ 	pcm++;
+ 
+ 	/* right now, the compiler creates bad asm from this... */
+@@ -169,7 +169,7 @@ void PolyphaseMono(short *pcm, int *vbuf, const int *coefBase)
+ 		MC2M(6)
+ 		MC2M(7)
+ 
+-		vb1 += 64;
++		vb1 += VBUF_ROW;
+ 		*(pcm)       = ClipToShort((int)SAR64(sum1L, (32-CSHIFT)), DEF_NFRACBITS);
+ 		*(pcm + 2*i) = ClipToShort((int)SAR64(sum2L, (32-CSHIFT)), DEF_NFRACBITS);
+ 		pcm++;
+diff --git a/firmware/third_party/helix-mp3/real/stproc.c b/firmware/third_party/helix-mp3/real/stproc.c
+index 4f6a751..8ca8ce6 100644
+--- a/firmware/third_party/helix-mp3/real/stproc.c
++++ b/firmware/third_party/helix-mp3/real/stproc.c
+@@ -44,6 +44,8 @@
+ #include "coder.h"
+ #include "assembly.h"
+ 
++#if MAX_NCHAN > 1	/* local change: stereo processing only for a stereo build (UPSTREAM.md) */
++
+ /**************************************************************************************
+  * Function:    MidSideProc
+  *
+@@ -294,3 +296,4 @@ void IntensityProcMPEG2(int x[MAX_NCHAN][MAX_NSAMP], int nSamps, FrameHeader *fh
+ 	return;
+ }
+ 
++#endif	/* MAX_NCHAN > 1 */
+diff --git a/firmware/third_party/helix-mp3/real/subband.c b/firmware/third_party/helix-mp3/real/subband.c
+index c0e6c3d..ab3662c 100644
+--- a/firmware/third_party/helix-mp3/real/subband.c
++++ b/firmware/third_party/helix-mp3/real/subband.c
+@@ -72,7 +72,7 @@ int Subband(MP3DecInfo *mp3DecInfo, short *pcmBuf)
+ 	mi = (IMDCTInfo *)(mp3DecInfo->IMDCTInfoPS);
+ 	sbi = (SubbandInfo*)(mp3DecInfo->SubbandInfoPS);
+ 
+-	if (mp3DecInfo->nChans == 2) {
++	if (MAX_NCHAN > 1 && mp3DecInfo->nChans == 2) {	/* local change: MAX_NCHAN (UPSTREAM.md) */
+ 		/* stereo */
+ 		for (b = 0; b < BLOCK_SIZE; b++) {
+ 			FDCT32(mi->outBuf[0][b], sbi->vbuf + 0*32, sbi->vindex, (b & 0x01), mi->gb[0]);

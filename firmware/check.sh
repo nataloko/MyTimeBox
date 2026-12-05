@@ -319,6 +319,9 @@ finish_jobs() {
 	fi
 }
 
+echo "### third party code: firmware/third_party/ is the pinned upstream plus tools/patches/ (tools/vendored.py)"
+$PY "$ROOT/tools/vendored.py" check
+echo
 echo "### firmware checks: timebox-ownhost (build.sh, the default: our controller with BTstack, plan 20 M4.2, M5.2)"
 if ! "$HERE/build.sh" > "$OUT/build-ownhost.log" 2>&1; then
 	tail -20 "$OUT/build-ownhost.log"
